@@ -996,6 +996,37 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   endif()
 endif()
 
+# ---- maya-gc4: GigaChat 4, llama.cpp's forward pass --------------------------
+# GigaChat 4 (37B total, 4B active: GatedDeltaNet + MLA layers, 192 experts, a NextN block; docs/CVECTOR.md
+# section 8) is not in Maya's pinned ggml, and its graph, its tokenizer and its chat template live in llama.cpp
+# (ggml-org/llama.cpp#32767, merged as "model: add GigaChat4").  maya-gc4 therefore links a LOCAL llama.cpp build
+# rather than re-deriving the model here: tools/cvec_create.py drives it for control vectors, whose capture
+# (`l_out` per layer) and file format are llama.cpp's, so the vectors load in maya-ds4/maya, maya-gc4 and vanilla
+# llama.cpp --control-vector alike.  Empty dirs: no target, and the rest of Maya is unaffected.  Outside the GPU
+# block above on purpose - a CPU-only llama.cpp build is enough to extract vectors, slowly.
+set(STRATA_LLAMA_DIR "" CACHE PATH "llama.cpp checkout to build maya-gc4 against (its GigaChat 4 model and headers)")
+set(STRATA_LLAMA_BUILD_DIR "" CACHE PATH "Matching built llama.cpp tree (bin/ holds libllama*.so)")
+if(STRATA_LLAMA_DIR AND STRATA_LLAMA_BUILD_DIR)
+  add_executable(maya-gc4 src/gc4/gc4_main.cpp)
+  target_include_directories(maya-gc4 PRIVATE
+    "${STRATA_LLAMA_DIR}/include" "${STRATA_LLAMA_DIR}/common" "${STRATA_LLAMA_DIR}/ggml/include")
+  target_compile_definitions(maya-gc4 PRIVATE GGML_SHARED)
+  if(NOT MSVC)
+    # (jinja's headers - pulled in by common/chat.h - keep unused statics; STRATA_WERROR would otherwise fail on
+    #  llama.cpp's own code, not ours)
+    target_compile_options(maya-gc4 PRIVATE -Wno-unused-function)
+  endif()
+  target_link_libraries(maya-gc4 PRIVATE strata_warnings)
+  foreach(_gc4_component IN ITEMS llama llama-common ggml ggml-base)
+    string(REPLACE "-" "_" _gc4_var "STRATA_LLAMA_${_gc4_component}")
+    find_library(${_gc4_var} NAMES ${_gc4_component} PATHS
+      "${STRATA_LLAMA_BUILD_DIR}/bin" "${STRATA_LLAMA_BUILD_DIR}/common" NO_DEFAULT_PATH REQUIRED)
+    target_link_libraries(maya-gc4 PRIVATE "${${_gc4_var}}")
+  endforeach()
+  # (the shared libraries stay where llama.cpp built them: the engine is run from this build tree)
+  set_target_properties(maya-gc4 PROPERTIES BUILD_RPATH "${STRATA_LLAMA_BUILD_DIR}/bin")
+endif()
+
 # ---- strata_kernels_cpu (P2.S3) ----
 #
 # A SEPARATE LIBRARY from `strata_kernels`, and `/arch:AVX512` is set on the SOURCE rather than on the target

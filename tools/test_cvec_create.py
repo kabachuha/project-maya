@@ -10,7 +10,9 @@ What it checks (the algorithm is jukofyork's, ported to numpy in tools/cvec_crea
   * the exported GGUF carries the exact keys the engine's ds4_cvec.hpp loader parses (architecture,
     direction.<L> F32[n_embd] with L the 0-based layer index, layer 0 left out, layer_count), skipping None
     layers;
-  * the A/B raw-memmap round-trip and the resume logic of the extraction.
+  * the A/B raw-memmap round-trip and the resume logic of the extraction;
+  * a .gguf pack's trunk geometry (block_count minus the NextN/MTP block) and the serve protocol
+    (READY / CVOK / TOK / PROMPT / ERR) that maya-gc4 speaks.
 """
 from __future__ import annotations
 
@@ -25,6 +27,7 @@ import numpy as np
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import cvec_create as cv  # noqa: E402
 from gguf_reader import GGUFFile  # noqa: E402
+from gguf_writer import GGUFWriter  # noqa: E402
 
 E, L, S = 128, 5, 400          # hidden dim, layers, samples per class
 RNG = np.random.default_rng(0)
@@ -257,6 +260,22 @@ def test_resume_keeps_extracted_rows():
             pass
         else:
             raise AssertionError("resume with a different geometry should raise SystemExit")
+        # the same geometry but a different model / regime / trait is a different run too (recorded in
+        # meta.json since the GigaChat 4 path; an older meta without them is still resumable)
+        meta_path.write_text(json.dumps({"done": 0, "T": T, "n_layers": n_layers, "n_embd": n_embd,
+                                         "trait": "language.json", "thinking": "chat", "pack": "gc4.gguf",
+                                         "class_names": ["simple", "ornate"]}))
+        for changed in ({"thinking": "thinking"}, {"pack": "other.gguf"}, {"trait": "character_focus.json"},
+                        {"class_names": ["alpha", "beta"]}):
+            try:
+                cv._open_samples(out, T, n_layers, n_embd, resume=True, run=changed)
+            except SystemExit:
+                pass
+            else:
+                raise AssertionError(f"resume with a different {list(changed)} should raise SystemExit")
+        assert cv._open_samples(out, T, n_layers, n_embd, resume=True,
+                                run={"thinking": "chat", "pack": "gc4.gguf"})[2] == 0
+        meta_path.write_text(json.dumps({"done": 0, "T": T, "n_layers": n_layers, "n_embd": n_embd}))
         (out / "A.npy").write_bytes(b"\x00" * 16)
         meta_path.write_text(json.dumps({"done": 0, "T": T, "n_layers": n_layers, "n_embd": n_embd}))
         try:
@@ -272,10 +291,75 @@ def test_resume_keeps_extracted_rows():
           "different-run / wrong-size / missing-file all handled")
 
 
+def test_pack_kind_geometry_and_serve_protocol():
+    # A .gguf pack is maya-gc4 (llama.cpp's model): the geometry is the trunk - block_count minus the
+    # NextN/MTP block the file carries (GigaChat 4: 33 - 1 = 32) - and the model hint is the architecture.
+    # A directory pack is maya-ds4's (ds4.txt, DeepSeek-V4.1's hint).  The serve handshake (READY, then
+    # one reply line per request: CVOK / TOK / PROMPT / GENOK, or ERR) is exercised against a stand-in
+    # engine, so no GPU and no model are needed.
+    with tempfile.TemporaryDirectory() as td:
+        p = pathlib.Path(td) / "tiny.gguf"
+        w = GGUFWriter()
+        w.add("general.architecture", "gigachat4")
+        w.add("gigachat4.embedding_length", 2560, "u32")
+        w.add("gigachat4.block_count", 33, "u32")
+        w.add("gigachat4.nextn_predict_layers", 1, "u32")
+        w.write(p)
+        assert cv.pack_is_gguf(p)
+        assert cv.read_geometry(p) == (2560, 32), "the NextN/MTP block must not count as a trunk layer"
+        assert cv.pack_model_hint(p) == "gigachat4"
+        # (a GGUF without nextn_predict_layers: every block is a trunk block)
+        q = pathlib.Path(td) / "plain.gguf"
+        w2 = GGUFWriter()
+        w2.add("general.architecture", "gigachat4")
+        w2.add("gigachat4.embedding_length", 2560, "u32")
+        w2.add("gigachat4.block_count", 32, "u32")
+        w2.write(q)
+        assert cv.read_geometry(q) == (2560, 32)
+        # (a directory: the pack's ds4.txt, and DeepSeek's hint)
+        d = pathlib.Path(td) / "pack"
+        d.mkdir()
+        (d / "ds4.txt").write_text("hidden_size 5120\nnum_hidden_layers 61\n")
+        assert not cv.pack_is_gguf(d)
+        assert cv.read_geometry(d) == (5120, 61)
+        assert cv.pack_model_hint(d) == cv.MODEL_HINT
+        # the serve protocol against a stand-in engine that speaks it: READY <n_embd> <n_layers>
+        fake = pathlib.Path(td) / "fake_engine.py"
+        fake.write_text("import sys\n"
+                        "print('READY 2560 32', flush=True)\n"
+                        "for line in sys.stdin:\n"
+                        "    line = line.strip()\n"
+                        "    if line == 'QUIT':\n"
+                        "        break\n"
+                        "    if line.startswith('PROMPT_CHAT '):\n"
+                        "        print('PROMPT ' + line.rsplit(' ', 1)[1], flush=True)\n"
+                        "    elif line.startswith('TOKENIZE_CHAT '):\n"
+                        "        print('TOK 1 2 3', flush=True)\n"
+                        "    elif line == 'BAD':\n"
+                        "        print('ERR boom', flush=True)\n"
+                        "    else:\n"
+                        "        print('CVOK 1 ' + line.split(' ')[1], flush=True)\n")
+        e = cv.ServeEngine([sys.executable, str(fake)])
+        assert e.geometry == (2560, 32), "READY's geometry is the pack's check on the engine"
+        assert e.ask("TOKENIZE_CHAT 0 aGk=", "TOK")[-1] == "TOK 1 2 3"
+        assert e.ask("PROMPT_CHAT 0 aGk=", "PROMPT")[-1] == "PROMPT aGk="
+        assert e.ask("CVEXTRACT_CHAT /tmp/x.bin 0 aGk=", "CVOK")[-1] == "CVOK 1 /tmp/x.bin"
+        try:
+            e.ask("BAD", "CVOK")
+        except SystemExit:
+            pass
+        else:
+            raise AssertionError("an ERR reply must raise SystemExit")
+        e.quit()
+    print("  packs: GGUF trunk geometry (33 - NextN 1), the architecture as the hint, ds4.txt for a "
+          "directory; READY / CVOK / TOK / PROMPT / ERR over the serve pipe OK")
+
+
 def _all():
     tests = [test_planted_direction_and_debias, test_discriminant_ratio_filters_noise,
              test_gguf_export_roundtrip, test_gguf_loader_contract,
-             test_samples_memmap_roundtrip_and_create, test_resume_keeps_extracted_rows]
+             test_samples_memmap_roundtrip_and_create, test_resume_keeps_extracted_rows,
+             test_pack_kind_geometry_and_serve_protocol]
     for t in tests:
         print(f"{t.__name__}:")
         t()
