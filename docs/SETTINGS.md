@@ -732,6 +732,38 @@ no consistent prompt-speed difference.
 | `--ablate-layer N` | the adapter's, or a one-direction file's | which `direction.N` of a control vector (1-4096) |
 | `--ablate-scale F` | the adapter's `abliterate.scale` (x `adapter.lora.alpha`), else 1 | s, 1e-6 to 1e6; 1 removes the component along r, above 1 over-projects |
 
+## LoRA adapters at any rank (`--lora`)
+
+`--ablate` takes a direction out of every write; a real LoRA adapter adds its own delta back on the writes it names,
+at any rank.  Both engines read llama.cpp's GGUF adapter format (`convert_lora_to_gguf.py`'s: `general.type
+"adapter"`, `adapter.type "lora"`, `adapter.lora.alpha`, and per target tensor `<base>.lora_a` / `<base>.lora_b`), so
+an adapter made for `llama-cli --lora` loads here unchanged, and the delta is the one llama.cpp computes:
+
+    W' = W + scale * B A,    scale = user_scale * (alpha > 0 ? alpha / rank : 1)
+
+`lora_a` holds A as GGUF dims `[in][r]` and `lora_b` holds B as `[r][out]` (dim 0 fastest), one rank for the whole
+adapter, F32 / F16 / BF16 factors.  The delta runs on the same activation the engine feeds the base matmul - F32 on
+the token path, the FP16 rows on the chunked prompt path - so each write moves by the direction the adapter learned
+on top of the engine's own rounding of the base GEMM, and under tensor parallelism every member applies its share of
+the inputs and the all-reduce sums the shares, as it sums the base's.  Rank up to 32; the routed experts' down is not
+applied on DeepSeek (their deltas need each expert's swiglu row, which the expert kernels do not hand back) and is
+refused there with that reason.
+
+| Engine | flag | targets it applies |
+| --- | --- | --- |
+| `maya-ds4` (DeepSeek-V4.1-Flash) | `--lora FILE [--lora-scale F]` | `blk.N.attn_output_b.weight` (the attention's output projection), `blk.N.ffn_down_shexp.weight` (the shared expert's down) |
+| `maya` (GLM-5.3-Flash) | `--lora FILE [SCALE]`, env `MAYA_GLM_LORA` / `MAYA_GLM_LORA_SCALE` | `blk.N.attn_output.weight` (the KDA / DSA mixer's out projection), `blk.N.ffn_down.weight` (the dense FFN's down, layers below `dense_lead`), `blk.N.ffn_down_shexp.weight` (the shared expert's down), `blk.N.ffn_down_exps.weight` (the routed experts' down, per expert and weighted by the route) |
+
+A target the file does not name is simply not applied - a partial adapter is fine, unlike `--ablate`'s whole-model
+one.  Refused before anything reaches the GPU: another architecture, no `adapter.type "lora"`, a target this engine
+does not apply, shapes that do not fit the site they land on, a second rank, a rank past 32, a non-finite factor, a
+layer past the model's depth.  `--lora` and `--ablate` are independent and may both be given.
+
+Measured on the two lucid adapters (rank 2, `adapter.lora.alpha` 0, so the scale is the user's): GLM-5.3-Flash's
+covers all 45 blocks' `attn_output` (8192 in on the 34 linear-attention layers, 16384 on the 11 full-attention ones),
+`ffn_down` on the 3 dense layers and `ffn_down_shexp` on the 42 sparse ones; DeepSeek-V4.1-Flash-1017's covers
+`attn_output_b` on blocks 0-31 and `ffn_down_shexp` on blocks 10-39, and has no routed-experts target.
+
 ## DeepSeek: tensor parallel 2 on Maya's own quants
 
 `--tp n` splits each expert's FFN between the group's GPUs, and a GGUF's experts split only in whole blocks of their

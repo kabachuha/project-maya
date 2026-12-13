@@ -99,6 +99,7 @@ void usage() {
                  "           [--suffix-draft N]\n"
                  "           [--vision on|off] [--mmap-experts on|off|auto]\n"
                  "           [--ablate DIRECTION.gguf|ADAPTER.gguf [--ablate-layer N] [--ablate-scale F]]\n"
+                 "           [--lora LORA.gguf [--lora-scale F]]\n"
                  "           [--control-vector-scaled FILE:SCALE[,...] | --control-vector FILE\n"
                  "            [--control-vector-layer-range A B] [--cvec-mode add|project] [--cvec-dir per-layer|single:L]]\n"
                  "           (--ids I,J,... [--images FILE] [--n N] [--dump-logits FILE] | --ppl FILE | --serve\n"
@@ -1466,6 +1467,8 @@ int main(int argc, char** argv) {
         else if (a == "--ablate") o.ablate = val("--ablate");
         else if (a == "--ablate-layer") o.ablate_layer = (int) num("--ablate-layer", 1, 4096, true);
         else if (a == "--ablate-scale") o.ablate_scale = (float) num("--ablate-scale", 1e-6, 1e6, false);
+        else if (a == "--lora") o.lora = val("--lora");
+        else if (a == "--lora-scale") o.lora_scale = (float) num("--lora-scale", 0.0, 1e6, false);
         else if (a == "--control-vector") o.cvec_files.push_back({val("--control-vector"), 1.0f});
         else if (a == "--control-vector-scaled") {
             // FILE:SCALE, comma-separated; the LAST colon splits, so a Windows path (C:\...) keeps its drive

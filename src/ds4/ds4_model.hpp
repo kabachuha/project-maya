@@ -58,6 +58,11 @@ struct Options {
     std::string ablate;
     int ablate_layer = 0;
     float ablate_scale = 0.0f;
+    // the LoRA adapter (ds4_lora.hpp): a llama.cpp-format LoRA GGUF applied as a delta on the writes it names (any
+    // rank up to 32; the attention's output projection and the shared expert's down), and the user's scale (0: 1 -
+    // the adapter's alpha / rank factor is folded in, as llama.cpp does)
+    std::string lora;
+    float lora_scale = 0.0f;
     // control vectors (ds4_cvec.hpp): the direction files and their scales (summed), the steered range (<= 0:
     // llama.cpp's default, 1 .. the last layer), the mode (0 project, 1 add), the single layer's direction
     // (project mode's single:L; -1: per-layer)

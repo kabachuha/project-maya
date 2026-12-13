@@ -1,6 +1,7 @@
 // src/ds4/ds4_kernels.cu - DeepSeek-V4.1's device kernels (see ds4_kernels.cuh).  No fast math here: the rotary
 // angles, the softmaxes and the roundings follow the reference's F32 arithmetic.  A window's token is blockIdx.y.
 #include "ds4_kernels.cuh"
+#include "ds4_lora.hpp"
 #include "ds4_pdl.cuh"
 #include "ds4_numerics.cuh"
 #include "ds4_q6k.cuh"
@@ -436,6 +437,38 @@ __global__ void __launch_bounds__(1024) project_out_kernel(float* __restrict__ y
     for (int e = threadIdx.x; e < dim; e += blockDim.x) dot += r[e] * y[e];
     const float a = scale * block_sum(dot);
     for (int e = threadIdx.x; e < dim; e += blockDim.x) y[e] -= a * r[e];
+}
+
+// the LoRA delta on a write (ds4_lora.hpp): y[t] += scale * B (A x[t]), one block a row
+template <bool F16X>
+__global__ void __launch_bounds__(kThreads) lora_rows_kernel(const float* __restrict__ A, const float* __restrict__ B,
+                                                             int a_stride, int a_off, const void* __restrict__ x,
+                                                             int x_ld, int x_off, int in, int r, int out, float scale,
+                                                             float* __restrict__ y, int y_ld) {
+    __shared__ float t[lora::kMaxRank];
+    const int row = blockIdx.x;
+    if (threadIdx.x < r) t[threadIdx.x] = 0.0f;
+    __syncthreads();
+    const uint16_t* xh = (const uint16_t*) x + (size_t) row * x_ld + x_off;
+    const float* xf = (const float*) x + (size_t) row * x_ld + x_off;
+    float part[lora::kMaxRank];
+    for (int j = 0; j < r; ++j) part[j] = 0.0f;
+    for (int i = threadIdx.x; i < in; i += blockDim.x) {
+        const float v = F16X ? __half2float(__ushort_as_half(xh[i])) : xf[i];
+        for (int j = 0; j < r; ++j) part[j] += A[(size_t) j * a_stride + a_off + i] * v;
+    }
+    for (int j = 0; j < r; ++j) {   // one block-wide reduce per rank element (a full-mask collective, outside any guard)
+        float v = part[j];
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
+        if ((threadIdx.x & 31) == 0) atomicAdd(&t[j], v);
+    }
+    __syncthreads();
+    float* yr = y + (size_t) row * y_ld;
+    for (int o = threadIdx.x; o < out; o += blockDim.x) {
+        float acc = 0.0f;
+        for (int j = 0; j < r; ++j) acc += B[(size_t) o * r + j] * t[j];
+        yr[o] += scale * acc;
+    }
 }
 
 __global__ void hc_post_kernel(const float* __restrict__ y, const float* __restrict__ res,
@@ -3432,6 +3465,18 @@ void hc_post_inplace(const float* y, float* h, const float* post, const float* c
 }
 void project_out(float* y, const float* r, float scale, int dim, int T, cudaStream_t s) {
     if (T > 0) project_out_kernel<<<T, 1024, 0, s>>>(y, r, scale, dim);
+}
+// the LoRA delta on a write (ds4_lora.hpp): y[t] += scale * B (A x[t]) for each of the T rows.  A is row-major
+// [r][a_stride] read from column a_off (a tensor-parallel member's share of the inputs), x the rows the base matmul
+// read (F32, or their FP16 bits when f16x), y the rows it wrote (row stride y_ld).  One block a row: the rank-r
+// intermediate is one block-wide reduce, then the output rows a strided FMA loop.
+void lora_rows(const float* A, const float* B, int a_stride, int a_off, const void* x, int x_ld, int x_off, int in,
+               int r, int out, float scale, float* y, int y_ld, bool f16x, int T, cudaStream_t s) {
+    if (T <= 0 || in <= 0 || r <= 0 || out <= 0 || A == nullptr || B == nullptr) return;
+    if (f16x)
+        lora_rows_kernel<true><<<T, kThreads, 0, s>>>(A, B, a_stride, a_off, x, x_ld, x_off, in, r, out, scale, y, y_ld);
+    else
+        lora_rows_kernel<false><<<T, kThreads, 0, s>>>(A, B, a_stride, a_off, x, x_ld, x_off, in, r, out, scale, y, y_ld);
 }
 void hc_mix_scale(const float* h, int hcdim, int n_mix, int T, float eps, float* mixes, cudaStream_t s) {
     pdl_launch(hc_mix_scale_kernel, T, kThreads, 0, s, h, hcdim, n_mix, eps, mixes);

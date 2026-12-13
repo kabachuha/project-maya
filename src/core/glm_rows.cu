@@ -420,8 +420,24 @@ bool Glm5Model::rows_layers(RowSeq* rw, int n, std::string& err) {
                 gf::kda_layers(kp + i0, kr + i0, std::min(gf::kKdaLayers, n - i0), g.norm_eps, s);
             gf::MvJob o = {Ly.out.q, S->gated_q, nullptr, S->mixer, nullptr, 1.0f, Ly.out.type, DI, E};
             if (!mv(&o, 1, "kda output")) return false;
+            if (Ly.lora_attn.has) {   // the adapter's delta on the KDA out projection (per row)
+                for (int i = 0; i < n; ++i) {
+                    gf::lora_a_q8(Ly.lora_attn.a, rows_q(S->gated_q, DI, i), DI, lora_.r, F->lora_t, s);
+                    gf::lora_b_f32(Ly.lora_attn.b, F->lora_t, Ly.lora_attn.out, lora_.r, Ly.lora_attn.scale,
+                                   rows(S->mixer, E, i), s);
+                }
+            }
         } else {
             if (!rows_dsa(il, rw, n, err)) return false;
+            if (Ly.lora_attn.has) {   // the adapter's delta on the DSA out projection (per row; rows_dsa left the
+                                      // q8 output in S->attn_q and the mixer written)
+                for (int i = 0; i < n; ++i) {
+                    gf::lora_a_q8(Ly.lora_attn.a, rows_q(S->attn_q, (int64_t) g.n_head * g.v_head, i),
+                                  g.n_head * g.v_head, lora_.r, F->lora_t, s);
+                    gf::lora_b_f32(Ly.lora_attn.b, F->lora_t, Ly.lora_attn.out, lora_.r, Ly.lora_attn.scale,
+                                   rows(S->mixer, E, i), s);
+                }
+            }
         }
 
         // ---- the FFN-side read (fused with the mixer's write), per row
@@ -446,6 +462,13 @@ bool Glm5Model::rows_layers(RowSeq* rw, int n, std::string& err) {
             gf::MvJob dn = {Ly.ffn_down.q, S->dhq, nullptr, S->ffn, nullptr, 1.0f, Ly.ffn_down.type, g.n_ff_dense,
                             E};
             if (!mv(&dn, 1, "dense ffn down")) return false;
+            if (Ly.lora_dense.has) {   // the adapter's delta on the dense FFN's down (per row)
+                for (int i = 0; i < n; ++i) {
+                    gf::lora_a_q8(Ly.lora_dense.a, rows_q(S->dhq, g.n_ff_dense, i), g.n_ff_dense, lora_.r, F->lora_t, s);
+                    gf::lora_b_f32(Ly.lora_dense.b, F->lora_t, Ly.lora_dense.out, lora_.r, Ly.lora_dense.scale,
+                                   rows(S->ffn, E, i), s);
+                }
+            }
         } else {
             if (!rows_moe(il, rw, n, err)) return false;
         }

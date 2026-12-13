@@ -258,6 +258,9 @@ struct Options {
     bool prefill_auto = false;
     std::string prefill_arg;           ///< `--prefill` as given (the GLM engine reads it as STRATA_GLM_PREFILL)
     std::string dflash;                ///< `--dflash`: a DFlash2 draft GGUF for the GLM engine (STRATA_GLM_DFLASH)
+    std::string lora;                  ///< `--lora`: a llama.cpp LoRA GGUF for the GLM engine (STRATA_GLM_LORA)
+    double lora_scale = 1.0;           ///< `--lora GGUF [SCALE]`: the user scale (STRATA_GLM_LORA_SCALE)
+    bool lora_scale_set = false;
     bool no_split_rows = false;        ///< plan v0.3 P4 A/B: one whole expert per pool thread
     /// Plan v0.3 P5: the prompt path borrows the top expert-cache slots for its buffers and refills them after
     /// the prompt (default); `--no-prefill-borrow` reserves the buffers' VRAM for the whole session instead.
@@ -352,6 +355,10 @@ void usage() {
                  "                       least one draft, up to 4 while the confidences' product stays at 0.9 -\n"
                  "                       MAYA_GLM_DFLASH_MIN / _CUM).  The model's\n"
                  "                       MTP block is not loaded with it.  Env: MAYA_GLM_DFLASH\n"
+                 "  --lora GGUF [SCALE]  (--glm-pack) a llama.cpp LoRA adapter GGUF (convert_lora_to_gguf.py), at any\n"
+                 "                       rank: applied to the attention out / dense down / shared and routed expert\n"
+                 "                       downs it targets; SCALE is the user scale (default 1, the alpha/rank factor\n"
+                 "                       is folded in, as in llama.cpp).  Env: MAYA_GLM_LORA / MAYA_GLM_LORA_SCALE\n"
                  "  --spec-follow PATH   (--glm-pack) speed A/B: every request decodes this continuation (token ids,\n"
                  "                       as --tokens-file takes them) instead of its own picks and ends with it; the\n"
                  "                       drafting decodes keep exactly the drafts that match it, so two builds or\n"
@@ -1054,6 +1061,10 @@ static int glm_pack_generate(const Options& o) {
     // --spec-follow / --spec-follow-save (else STRATA_GLM_SPEC_FOLLOW / _SAVE): read below, once the vocabulary is known
     if (!o.spec_follow.empty()) set_env("STRATA_GLM_SPEC_FOLLOW", o.spec_follow.c_str());
     if (!o.spec_follow_save.empty()) set_env("STRATA_GLM_SPEC_FOLLOW_SAVE", o.spec_follow_save.c_str());
+    // the LoRA adapter (--lora GGUF [SCALE], else STRATA_GLM_LORA / STRATA_GLM_LORA_SCALE): loaded with the model
+    if (!o.lora.empty()) set_env("STRATA_GLM_LORA", o.lora.c_str());
+    if (o.lora_scale_set)
+        set_env("STRATA_GLM_LORA_SCALE", std::to_string(o.lora_scale).c_str());
     // the expert profile (Strata's profile.bin: setup passes data/expert-profile-glm.bin) and the routing trace
     // (--dump-routing: tools/make_profile.py's input), before the load reads the one and the first prompt the other
     if (!o.expert_profile.empty()) model.set_expert_profile(o.expert_profile);
@@ -4440,6 +4451,16 @@ int main(int argc, char** argv) {
         else if (a == "--spec-split") o.spec_split = true;
         else if (a == "--layer-split") o.layer_split = next("--layer-split");
         else if (a == "--dflash") o.dflash = next("--dflash");
+        else if (a == "--lora") {
+            o.lora = next("--lora");
+            o.lora_scale = 1.0;
+            o.lora_scale_set = false;
+            if (i + 1 < argc && argv[i + 1][0] != '-') {   // the optional scale: the next arg, if it is not a flag
+                o.lora_scale = std::atof(argv[i + 1]);
+                o.lora_scale_set = true;
+                ++i;
+            }
+        }
         else if (a == "--split-device") o.split_device = next("--split-device");
         else if (a == "--pcie-mode") o.pcie_mode = next("--pcie-mode");
         else if (a == "--serve") o.serve = true;

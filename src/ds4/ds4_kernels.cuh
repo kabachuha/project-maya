@@ -105,6 +105,11 @@ struct HcFuse {
 void hc_split_pre_norm(const HcFuse& a, cudaStream_t s, int T = 1);
 /// Abliteration: y[t] -= scale * r (r . y[t]) for each of the T rows (r unit length, [dim]).
 void project_out(float* y, const float* r, float scale, int dim, int T, cudaStream_t s);
+/// The LoRA delta on a write (ds4_lora.hpp): y[t] += scale * B (A x[t]) for each of the T rows.  A row-major
+/// [r][a_stride] from column a_off, x the rows the base matmul read (F32, or FP16 bits when f16x) at row stride x_ld
+/// from column x_off, y the rows it wrote at row stride y_ld.
+void lora_rows(const float* A, const float* B, int a_stride, int a_off, const void* x, int x_ld, int x_off, int in,
+               int r, int out, float scale, float* y, int y_ld, bool f16x, int T, cudaStream_t s);
 /// A chunk's hc_mix: the dots of each row with the n_mix weights already in mixes (a GEMM's, rows 32 apart), times
 /// rsqrt(mean(h_row^2) + eps) - hc_mix's value up to the dots' summation order.
 void hc_mix_scale(const float* h, int hcdim, int n_mix, int T, float eps, float* mixes, cudaStream_t s);

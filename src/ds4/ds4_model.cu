@@ -15,6 +15,7 @@
 #include "ds4_cpu_exl3.hpp"
 #include "ds4_ablate.hpp"
 #include "ds4_cvec.hpp"
+#include "ds4_lora.hpp"
 #include "ds4_engram_io.hpp"
 
 #include "ds4_gguf.cuh"
@@ -606,6 +607,9 @@ struct Dev {
     float* d_proj_norm = nullptr;
     cudaEvent_t ev_seed = nullptr;
     float* abl_r = nullptr;   // abliteration: the direction (unit, [dim]) every write of this device loses (or null)
+    // the LoRA adapter (ds4_lora.hpp): this device's copies of the targets' A / B tables, indexed [il * 2 + k]
+    // (k 0: attn_output_b, 1: ffn_down_shexp; null when the adapter names no such target for that layer)
+    std::vector<const float*> lora_a, lora_b;
     float* cap = nullptr;     // control-vector extraction: the stream-mean scratch (dim floats, lazily allocated)
     // threads / tensor parallelism: its group and its index in it, the group's all-reduces it took part in, xfer_put's
     // block counter, the hand-off to the next group (host-mapped: h | pre | topk | cand, then its flag), the window
@@ -777,6 +781,9 @@ struct Layer {
     size_t hblob = 0;
     bool packed_host = false;  // NH1: consecutive GPU-ready member blobs in each resident host slot
     int ff0 = 0, ffn = 0;     // this member's FFN columns [ff0, ff0 + ffn) (split128 of n_ff; the whole one alone)
+    // this member's share of the LoRA targets' inputs (ds4_lora.hpp), the same splits mat() gave the base matrices:
+    // [la0, la0 + lan) of attn_output_b's o_groups * o_lora_rank inputs, [ls0, ls0 + lsn) of ffn_down_shexp's
+    int la0 = 0, lan = 0, ls0 = 0, lsn = 0;
     // this member's heads [ah0, ah0 + ahn) and wo_a groups [og0, og0 + ogn) - all of them alone; in a group of more
     // members than the heads split among evenly (head_members: 9, 7 or 6 over 64 heads), the first ones none: their
     // attention adds nothing to the sum
@@ -1006,6 +1013,8 @@ struct Model::Impl {
     std::vector<float> abl_dir;
     float abl_scale = 0.0f;
     std::string abl_what;
+    // the LoRA adapter (ds4_lora.hpp): the targets' factors on the host, the rank and the scale, the start-up line
+    lora::Adapter lora_;
     // control-vector extraction (cvec_extract): while cap_last_, the last token's stream means (row 0 the
     // embedding's, row il + 1 layer il's) land in cap_host_ as the layers run
     std::atomic<bool> cap_last_{false};
@@ -2046,6 +2055,18 @@ struct Model::Impl {
     void ablate(const Dev& d, float* y, int T, cudaStream_t s) const {
         if (d.abl_r != nullptr) project_out(y, d.abl_r, abl_scale, g.dim, T, s);
     }
+    // the LoRA adapter's delta on one write (ds4_lora.hpp): layer il's target k (0 attn_output_b, 1 ffn_down_shexp),
+    // the member's share of the inputs [w0, w0 + wn) of the base matmul's (la0 / ls0), x the rows it read (F32, or
+    // their FP16 bits when f16x) at row stride x_ld, y the rows it wrote at row stride y_ld.  Nothing when the
+    // adapter names no such target for that layer.
+    void lora_write(const Dev& d, int il, int k, const void* x, int x_ld, int w0, int wn, int T, float* y, int y_ld,
+                    bool f16x, cudaStream_t s) const {
+        const float* A = d.lora_a[(size_t) il * 2 + k];
+        const float* B = d.lora_b[(size_t) il * 2 + k];
+        if (A == nullptr) return;
+        const lora::Target& t = k == 0 ? lora_.layers[(size_t) il].attn : lora_.layers[(size_t) il].sh;
+        lora_rows(A, B, t.in, w0, x, x_ld, w0, wn, lora_.rank, g.dim, lora_.scale, y, y_ld, f16x, T, s);
+    }
     // control-vector extraction: the window's last row's streams mean (the stream the vector would steer) into
     // cap_host_'s row (row 0: the embedding's, row il + 1: layer il's) - the hc_mean the DSpark taps use, a D2H
     // of the one row (the capture is once per extraction, so the wait is not on the hot path)
@@ -2916,6 +2937,32 @@ struct Model::Impl {
                 if (!dalloc(d, d.abl_r, abl_dir.size(), err)) return false;
                 CK(cudaSetDevice(d.id));
                 CK(cudaMemcpy(d.abl_r, abl_dir.data(), abl_dir.size() * sizeof(float), cudaMemcpyHostToDevice));
+            }
+        }
+        // the LoRA adapter (ds4_lora.hpp): the targets read once, their tables copied to every device (the deltas are
+        // applied where the base writes are, each member on its own share of the inputs - la0 / ls0)
+        if (!o.lora.empty() && !o.vision_only) {
+            lora::Geo lg;
+            lg.dim = g.dim;
+            lg.nl = g.nl;
+            lg.o_in = g.o_groups * g.o_lora;
+            lg.ff = g.ff;
+            if (!lora::load(o.lora, lg, o.lora_scale, lora_, err)) return false;
+            for (Dev& d : devs) {
+                d.lora_a.assign((size_t) g.nl * 2, nullptr);
+                d.lora_b.assign((size_t) g.nl * 2, nullptr);
+                CK(cudaSetDevice(d.id));
+                for (int il = 0; il < g.nl; ++il)
+                    for (int k = 0; k < 2; ++k) {
+                        const lora::Target& t = k == 0 ? lora_.layers[(size_t) il].attn : lora_.layers[(size_t) il].sh;
+                        if (!t.has) continue;
+                        float *da = nullptr, *db = nullptr;
+                        if (!dalloc(d, da, t.a.size(), err) || !dalloc(d, db, t.b.size(), err)) return false;
+                        CK(cudaMemcpy(da, t.a.data(), t.a.size() * sizeof(float), cudaMemcpyHostToDevice));
+                        CK(cudaMemcpy(db, t.b.data(), t.b.size() * sizeof(float), cudaMemcpyHostToDevice));
+                        d.lora_a[(size_t) il * 2 + k] = da;
+                        d.lora_b[(size_t) il * 2 + k] = db;
+                    }
             }
         }
         // control vectors (llama.cpp's --control-vector): the directions read once (ds4_cvec.hpp), the kernel's
@@ -5404,6 +5451,19 @@ struct Model::Impl {
                       mat(d, P + "ffn.shared_experts.w2", l.s2, err, &sp, mi, nm, false, l.il % nm, sr0, l.ffn) &&
                       mat(d, P + "ffn.shared_experts.w3", l.s3, err, &sp, mi, nm, true, l.il % nm, sr0, l.ffn);
             if (!ok) return false;
+            // the LoRA targets' input shares (ds4_lora.hpp): the same splits mat() gave the base matrices - wo_b's
+            // inputs by heads (ha of na; a member with no heads adds nothing), the shared expert's down by the member
+            // (mi of nm), or its explicit FFN range when the shared expert is split unevenly
+            const int o_in = g.o_groups * g.o_lora;
+            l.lan = l.ahn == 0 ? 0 : o_in / std::max(1, na);
+            l.la0 = ha * l.lan;
+            if (sr0 >= 0) {
+                l.ls0 = sr0;
+                l.lsn = l.ffn;
+            } else {
+                l.lsn = g.ff / std::max(1, nm);
+                l.ls0 = mi * l.lsn;
+            }
             // (decode's shared expert runs with the routed experts' FF as its rows' stride: the same width a member)
             if (nm > 1 && tp_uneven && (l.s1.n != l.ffn || l.s3.n != l.ffn || l.s2.k != l.ffn)) {
                 err = "layer " + std::to_string(l.il) + ": the shared expert's part (" + std::to_string(l.s1.n) +
@@ -7204,6 +7264,7 @@ struct Model::Impl {
     std::string describe() const {
         std::ostringstream s;
         if (!abl_what.empty()) s << abl_what << "\n";
+        if (!lora_.what.empty()) s << lora_.what << "\n";
         for (size_t di = 0; di < devs.size(); ++di) {
             const Dev& d = devs[di];
             int a = -1, b = -1, ev = 0, et = 0;
@@ -13535,7 +13596,9 @@ struct Model::Impl {
         } else
             swiglu(d.sg, d.su, T * FF, g.lim, d.sh, d.st);
         x3::MvJob j = job(l.s2, d.sh, d.sh_out, T, FF, g.dim);
-        return mv_n(d, &j, 1, err, q8 ? &pq : nullptr);
+        if (!mv_n(d, &j, 1, err, q8 ? &pq : nullptr)) return false;
+        lora_write(d, l.il, 1, d.sh, FF, l.ls0, l.lsn, T, d.sh_out, g.dim, false, d.st);
+        return true;
     }
     // (DS4_HC_FUSE) hc_split_pre_norm's arguments for layer l's attention (ffn false) or FFN: its split weights and
     // norm, the model's constants, these buffers (a decoded token's)
@@ -14415,6 +14478,7 @@ struct Model::Impl {
                     return false;
             x3::rows_f16(c.oa, OG * g.o_lora, nullptr, na, OG * g.o_lora, c.oa16, s);
             if (!gemm(d, c, l.wo_b, c.oa16, OG * g.o_lora, na, c.acc + (size_t) a0 * D, D, 0.0f, err)) return false;
+            lora_write(d, l.il, 0, c.oa16, OG * g.o_lora, l.la0, l.lan, na, c.acc + (size_t) a0 * D, D, true, s);
             prof_mark(d, 1);
             if (slab_ar) {
                 CK(cudaEventRecord(c.ar_go, s));
@@ -14454,6 +14518,7 @@ struct Model::Impl {
         swiglu(c.sg, c.su, T * FF, g.lim, c.sg, s);
         x3::rows_f16(c.sg, FF, nullptr, T, FF, c.sh16, s);
         if (!gemm(d, c, l.s2, c.sh16, FF, T, c.acc, D, 0.0f, err)) return false;
+        lora_write(d, l.il, 1, c.sh16, FF, l.ls0, l.lsn, T, c.acc, D, true, s);
         prof_mark(d, 2);
         // the expert stream's copies keep going while the device runs this layer's attention, routing and shared
         // expert: the next items (this layer's likely experts, queued when the layer before routed) go out as they
@@ -16974,6 +17039,7 @@ struct Model::Impl {
                 j[gi] = job(l.wo_a[gi], d.o + (size_t) gi * per, d.oa + (size_t) gi * g.o_lora, T, HQ, (size_t) OG * g.o_lora);
             if (!mv_n(d, j, OG, err)) return false;
             if (!mv(d, {job(l.wo_b, d.oa, d.ao, T, (size_t) OG * g.o_lora, D)}, err)) return false;
+            lora_write(d, l.il, 0, d.oa, OG * g.o_lora, l.la0, l.lan, T, d.ao, D, false, s);
         } else CK(cudaMemsetAsync(d.ao, 0, (size_t) T * D * sizeof(*d.ao), s));   // (no heads: nothing to add)
         if (nm > 1) allreduce(d.ao, T * D, ag, mi, ++d.ar_seq, d.xcnt, s);
         if (hs) CK(cudaStreamWaitEvent(s, d.hc_done, 0));
